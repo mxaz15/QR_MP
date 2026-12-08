@@ -89,6 +89,49 @@ def obtener_vigencia_operacion():
 # OPERACIONES.JSON
 # --------------------------------------------------
 
+
+def maquina_disponible(box_id):
+    """
+    Consulta maquinas.json y devuelve True si el box
+    está disponible y False si está ocupado.
+
+    Si no puede verificar el estado, genera un error.
+    """
+
+    archivo = BASE_DIR / "maquinas.json"
+
+    with open(archivo, "r", encoding="utf-8") as f:
+        datos = json.load(f)
+
+    maquinas = datos.get("maquinas")
+
+    if not isinstance(maquinas, list):
+        raise ValueError(
+            "El archivo maquinas.json no tiene una lista válida."
+        )
+
+    maquina = next(
+        (
+            m for m in maquinas
+            if m.get("box_id", "").strip().upper() == box_id
+        ),
+        None
+    )
+
+    if maquina is None:
+        raise ValueError(
+            f"No existe el box {box_id} en maquinas.json."
+        )
+
+    ocupada = maquina.get("ocupada")
+
+    if not isinstance(ocupada, bool):
+        raise ValueError(
+            f"El estado de {box_id} debe ser True o False."
+        )
+
+    return not ocupada
+
 def cargar_operaciones():
     if not ARCHIVO_OPERACIONES.exists():
         return []
@@ -675,10 +718,13 @@ def verificar_operacion(operacion):
 
 
 
+
 def ejecutar_verificacion():
     """
     Verifica operaciones pendientes y controla pagos tardíos
     de operaciones vencidas durante las últimas 24 horas.
+
+    Devuelve estadísticas de cada ciclo de verificación.
     """
 
     with lock_operaciones:
@@ -688,6 +734,7 @@ def ejecutar_verificacion():
         ahora = datetime.now(timezone.utc)
 
         pendientes = []
+        vencidas_seguimiento = []
 
         for operacion in operaciones:
 
@@ -703,40 +750,122 @@ def ejecutar_verificacion():
                 if not fecha_vencimiento:
                     continue
 
-                fecha_vencimiento = datetime.fromisoformat(
-                    fecha_vencimiento
-                )
-
-                if fecha_vencimiento.tzinfo is None:
-                    fecha_vencimiento = fecha_vencimiento.replace(
-                        tzinfo=timezone.utc
+                try:
+                    fecha_vencimiento = datetime.fromisoformat(
+                        fecha_vencimiento
                     )
 
-                horas_transcurridas = (
-                    ahora - fecha_vencimiento
-                ).total_seconds() / 3600
+                    if fecha_vencimiento.tzinfo is None:
+                        fecha_vencimiento = fecha_vencimiento.replace(
+                            tzinfo=timezone.utc
+                        )
 
-                if horas_transcurridas <= 24:
-                    pendientes.append(operacion.copy())
+                    horas_transcurridas = (
+                        ahora - fecha_vencimiento
+                    ).total_seconds() / 3600
 
-    for operacion in pendientes:
+                    if 0 <= horas_transcurridas <= 24:
+                        vencidas_seguimiento.append(operacion.copy())
+
+                except (ValueError, TypeError) as error:
+                    print(
+                        f"[ERROR FECHA] "
+                        f"{operacion.get('external_reference')}: {error}"
+                    )
+
+    # Consultar Mercado Pago fuera del lock
+    operaciones_a_verificar = (
+        pendientes + vencidas_seguimiento
+    )
+
+    errores = 0
+
+    for operacion in operaciones_a_verificar:
+
+        referencia = operacion.get(
+            "external_reference",
+            "Referencia desconocida"
+        )
 
         try:
             verificar_operacion(operacion)
 
         except requests.RequestException as error:
 
+            errores += 1
+
             print(
-                f"[ERROR API] "
-                f"{operacion['external_reference']}: {error}"
+                f"[ERROR API] {referencia}: {error}"
             )
 
         except Exception as error:
 
+            errores += 1
+
             print(
-                f"[ERROR VERIFICADOR] "
-                f"{operacion['external_reference']}: {error}"
+                f"[ERROR VERIFICADOR] {referencia}: {error}"
             )
+
+    return {
+        "pendientes": len(pendientes),
+        "vencidas_seguimiento": len(vencidas_seguimiento),
+        "consultadas": len(operaciones_a_verificar),
+        "errores": errores
+    }
+
+
+
+
+def mostrar_resumen_operaciones():
+    """
+    Muestra un resumen de las operaciones almacenadas
+    al iniciar el servidor.
+    """
+
+    with lock_operaciones:
+        operaciones = cargar_operaciones()
+
+    # Contabilizar operaciones por estado
+    pendientes = sum(
+        1 for op in operaciones
+        if op.get("status") in ("creating", "pending")
+    )
+
+    aprobadas = sum(
+        1 for op in operaciones
+        if op.get("status") == "approved"
+    )
+
+    vencidas = sum(
+        1 for op in operaciones
+        if op.get("status") == "expired"
+    )
+
+    revision_manual = sum(
+        1 for op in operaciones
+        if op.get("status") in (
+            "review_required",
+            "multiple_approved"
+        )
+    )
+
+    rechazadas = sum(
+        1 for op in operaciones
+        if op.get("status") in ("rejected", "cancelled")
+    )
+
+    total = len(operaciones)
+
+    print("\n====================================")
+    print("    RECUPERACION DE OPERACIONES")
+    print("====================================")
+    print(f"Total de operaciones: {total}")
+    print(f"Operaciones pendientes: {pendientes}")
+    print(f"Operaciones aprobadas: {aprobadas}")
+    print(f"Operaciones vencidas: {vencidas}")
+    print(f"Requieren revision manual: {revision_manual}")
+    print(f"Rechazadas o canceladas: {rechazadas}")
+    print("====================================\n")
 
 
 
@@ -748,20 +877,88 @@ def hilo_verificador():
         "verificacion", {}
     ).get("intervalo_consulta", 5)
 
+    intervalo = max(1, float(intervalo))
+
+    # Mostrar inicio del verificador
+    print("\n")
+    print("====================================")
+    print("       VERIFICADOR DE PAGOS")
+    print("====================================")
+    print(f"Intervalo de consulta: {intervalo:g} segundos")
+    print("Iniciando verificación...")
+    print("====================================")
+
+    ultimo_aviso = time.monotonic()
+    resultado = ejecutar_verificacion()
+
+    print(f"Operaciones pendientes: {resultado['pendientes']}")
     print(
-        f"\n[VERIFICADOR] Iniciado. "
-        f"Intervalo: {intervalo} segundos."
+        f"Operaciones vencidas en seguimiento: "
+        f"{resultado['vencidas_seguimiento']}"
     )
+    print(f"Operaciones recuperadas para consultar: {resultado['consultadas']}")
+    print("====================================")
 
     while True:
 
         try:
-            ejecutar_verificacion()
+
+            resultado = ejecutar_verificacion()
+
+            # Mostrar estadísticas del primer ciclo
+            if ultimo_aviso == 0:
+                pass
 
         except Exception as error:
-            print("[ERROR GENERAL DEL VERIFICADOR]", error)
+
+            print(
+                f"[ERROR GENERAL DEL VERIFICADOR] {error}"
+            )
+
+            resultado = {
+                "pendientes": 0,
+                "vencidas_seguimiento": 0,
+                "consultadas": 0,
+                "errores": 1
+            }
+
+        # Mostrar estado de funcionamiento cada 30 segundos
+        ahora_monotonic = time.monotonic()
+
+        if ahora_monotonic - ultimo_aviso >= 30:
+
+            hora = datetime.now().astimezone().strftime("%H:%M:%S")
+
+            print(
+                f"\n[{hora}] VERIFICADOR FUNCIONANDO"
+            )
+
+            print(
+                f"Operaciones pendientes: "
+                f"{resultado['pendientes']}"
+            )
+
+            print(
+                f"Operaciones vencidas en seguimiento: "
+                f"{resultado['vencidas_seguimiento']}"
+            )
+
+            print(
+                f"Operaciones consultadas: "
+                f"{resultado['consultadas']}"
+            )
+
+            if resultado["errores"] > 0:
+                print(
+                    f"Errores en el ciclo: {resultado['errores']}"
+                )
+            else:
+                print("Sin errores en el último ciclo.")
+
+            ultimo_aviso = ahora_monotonic
 
         time.sleep(intervalo)
+
 
 
 def iniciar_verificador():
@@ -774,6 +971,11 @@ def iniciar_verificador():
 
     hilo.start()
 
+
+
+# --------------------------------------------------
+# PAGINA PRINCIPAL
+# --------------------------------------------------
 
 
 # --------------------------------------------------
@@ -793,17 +995,32 @@ def inicio():
             mensaje="El box solicitado no existe o está deshabilitado."
         ), 404
 
+    try:
+        disponible = maquina_disponible(box_id)
+
+    except Exception as error:
+
+        print("[ERROR ESTADO MAQUINA]", error)
+
+        return render_template(
+            "error.html",
+            mensaje="No se pudo verificar el estado de la máquina. "
+                    "Contactá al personal del lavadero."
+        ), 500
+
     monto = obtener_monto()
 
-    # Identificador único de este formulario.
     request_id = str(uuid.uuid4())
 
     return render_template(
         "pago.html",
         box=box,
         monto=monto,
-        request_id=request_id
+        request_id=request_id,
+        maquina_ocupada=not disponible
     )
+
+
 
 
 # --------------------------------------------------
@@ -834,7 +1051,8 @@ def iniciar_pago():
 
     monto = obtener_monto()
 
-    # Evita que un doble clic cree dos operaciones para el mismo formulario.
+    # Evita que un doble clic cree dos operaciones
+    # para el mismo formulario.
     with lock_operaciones:
 
         operaciones = cargar_operaciones()
@@ -848,12 +1066,39 @@ def iniciar_pago():
         )
 
         if existente:
+
             if existente.get("init_point"):
                 return redirect(existente["init_point"])
 
             return render_template(
                 "error.html",
-                mensaje="La solicitud ya está siendo procesada. Esperá unos segundos."
+                mensaje="La solicitud ya está siendo procesada. "
+                        "Esperá unos segundos."
+            ), 409
+
+        # Verificar nuevamente la disponibilidad
+        # antes de crear una operación.
+        try:
+            disponible = maquina_disponible(box_id)
+
+        except Exception as error:
+
+            print("[ERROR ESTADO MAQUINA]", error)
+
+            return render_template(
+                "error.html",
+                mensaje="No se pudo verificar el estado de la máquina. "
+                        "Contactá al personal del lavadero."
+            ), 500
+
+        if not disponible:
+
+            return render_template(
+                "pago.html",
+                box=box,
+                monto=monto,
+                request_id=request_id,
+                maquina_ocupada=True
             ), 409
 
         referencia = (
@@ -883,10 +1128,10 @@ def iniciar_pago():
     # La llamada a Mercado Pago se hace fuera del lock.
     # Así otros boxes pueden iniciar sus operaciones en paralelo.
 
-    
     detalle_error = ""
 
     try:
+
         resultado, url_pago = crear_preferencia(
             box,
             monto,
@@ -953,21 +1198,20 @@ def iniciar_pago():
 # INICIO DEL SERVIDOR
 # --------------------------------------------------
 
+
 if __name__ == "__main__":
 
-    if "--conciliar" in sys.argv:
+    config = cargar_configuracion()
 
-        conciliar_operaciones_pendientes()
+    # Mostrar resumen de operaciones anteriores
+    mostrar_resumen_operaciones()
 
-    else:
+    # Iniciar verificador automático
+    iniciar_verificador()
 
-        config = cargar_configuracion()
-
-        iniciar_verificador()
-
-        app.run(
-            host=config["servidor"]["host"],
-            port=config["servidor"]["puerto"],
-            debug=False,
-            use_reloader=False
-        )
+    app.run(
+        host=config["servidor"]["host"],
+        port=config["servidor"]["puerto"],
+        debug=False,
+        use_reloader=False
+    )

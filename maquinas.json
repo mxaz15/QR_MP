@@ -1,0 +1,17 @@
+
+{
+    "maquinas": [
+        {
+            "box_id": "BOX01",
+            "ocupada": false
+        },
+        {
+            "box_id": "BOX02",
+            "ocupada": false
+        },
+        {
+            "box_id": "BOX03",
+            "ocupada": true
+        }
+    ]
+}

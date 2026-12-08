@@ -1,12 +1,15 @@
 
 <!DOCTYPE html>
 <html lang="es">
+
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+
     <title>Pago de lavado</title>
 
     <style>
+
         body {
             font-family: Arial, sans-serif;
             background: #f2f4f7;
@@ -63,6 +66,25 @@
             font-size: 13px;
             margin-top: 22px;
         }
+
+        .ocupada {
+            background: #fff3f3;
+            border: 1px solid #e5aaaa;
+            border-radius: 10px;
+            padding: 20px;
+            margin-top: 25px;
+        }
+
+        .ocupada h2 {
+            color: #c0392b;
+            margin-top: 0;
+        }
+
+        .ocupada p {
+            color: #555;
+            line-height: 1.5;
+        }
+
     </style>
 </head>
 
@@ -76,29 +98,46 @@
             {{ box.nombre }}
         </div>
 
-        <p>Importe del servicio</p>
+        {% if maquina_ocupada %}
 
-        <div class="importe">
-            $ {{ "{:,.0f}".format(monto).replace(",", ".") }}
-        </div>
+            <div class="ocupada">
 
-        <form action="/iniciar-pago" method="POST">
+                <h2>Máquina ocupada</h2>
 
-            <input type="hidden" name="box_id"
-                   value="{{ box.id }}">
+                <p>
+                    La máquina está ocupada.
+                    Intentá nuevamente cuando termine el lavado.
+                </p>
 
-            <input type="hidden" name="request_id"
-                   value="{{ request_id }}">
+            </div>
 
-            <button type="submit">
-                PAGAR CON MERCADO PAGO
-            </button>
+        {% else %}
 
-        </form>
+            <p>Importe del servicio</p>
 
-        <div class="aclaracion">
-            Serás redirigido a Mercado Pago para completar el pago.
-        </div>
+            <div class="importe">
+                $ {{ "{:,.0f}".format(monto).replace(",", ".") }}
+            </div>
+
+            <form action="/iniciar-pago" method="POST">
+
+                <input type="hidden" name="box_id"
+                       value="{{ box.id }}">
+
+                <input type="hidden" name="request_id"
+                       value="{{ request_id }}">
+
+                <button type="submit">
+                    PAGAR CON MERCADO PAGO
+                </button>
+
+            </form>
+
+            <div class="aclaracion">
+                Serás redirigido a Mercado Pago para completar el pago.
+            </div>
+
+        {% endif %}
 
     </div>
 
