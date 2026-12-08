@@ -26,6 +26,7 @@
         "puerto": 5000
     },
     "verificacion": {
-        "intervalo_consulta": 5
-    }
+    "intervalo_consulta": 5,
+    "vigencia_operacion_minutos": 10
+}
 }

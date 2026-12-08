@@ -65,6 +65,26 @@ def obtener_monto():
     return monto
 
 
+def obtener_vigencia_operacion():
+    """
+    Obtiene la vigencia máxima de una operación
+    desde config.json.
+    """
+
+    config = cargar_configuracion()
+
+    minutos = config.get(
+        "verificacion", {}
+    ).get("vigencia_operacion_minutos", 10)
+
+    minutos = int(minutos)
+
+    if minutos <= 0:
+        raise ValueError(
+            "vigencia_operacion_minutos debe ser mayor que cero."
+        )
+
+    return minutos
 # --------------------------------------------------
 # OPERACIONES.JSON
 # --------------------------------------------------
@@ -98,7 +118,8 @@ def crear_preferencia(box, monto, referencia):
 
     # Fecha y hora de creación y vencimiento
     ahora = datetime.now().astimezone()
-    vencimiento = ahora + timedelta(minutes=10)
+    vigencia = obtener_vigencia_operacion()
+    vencimiento = ahora + timedelta(minutes=vigencia)
 
     datos = {
         "items": [
@@ -292,18 +313,18 @@ def conciliar_operaciones_pendientes():
         # Consultar preferencia
         try:
             if preference_id:
+                
                 preferencia = consultar_preferencia(preference_id)
 
                 print("\nEstado de la preferencia:")
                 print(f"  Preference ID: {preference_id}")
-                print(
-                    f"  Preference expired: "
-                    f"{preferencia.get('preference_expired')}"
-                )
-                print(
-                    f"  Fecha de vencimiento: "
-                    f"{preferencia.get('expiration_date_to')}"
-                )
+                print(f"  Hora local actual: {datetime.now().astimezone().isoformat()}")
+                print(f"  Date created: {preferencia.get('date_created')}")
+                print(f"  Expires: {preferencia.get('expires')}")
+                print(f"  Expiration from: {preferencia.get('expiration_date_from')}")
+                print(f"  Expiration to: {preferencia.get('expiration_date_to')}")
+                print(f"  Preference expired: {preferencia.get('preference_expired')}")
+
 
         except Exception as e:
             print(f"Error consultando preferencia: {e}")
@@ -341,9 +362,13 @@ def validar_pago(pago, operacion):
     return True, "Pago validado correctamente."
 
 
+
 def actualizar_operacion(referencia, cambios):
     """
     Actualiza una operación protegiendo el archivo JSON.
+
+    Las operaciones vencidas solamente pueden pasar
+    a revisión manual.
     """
 
     with lock_operaciones:
@@ -354,38 +379,76 @@ def actualizar_operacion(referencia, cambios):
 
             if operacion["external_reference"] == referencia:
 
-                # Evitar modificar una operación que ya fue procesada.
-                if operacion.get("status") != "pending":
+                estado_actual = operacion.get("status")
+
+                # Operaciones pendientes:
+                # permiten las transiciones habituales.
+                if estado_actual == "pending":
+                    operacion.update(cambios)
+
+                # Operaciones vencidas:
+                # solamente pueden pasar a revisión manual.
+                elif estado_actual == "expired":
+
+                    if cambios.get("status") != "review_required":
+                        return
+
+                    operacion.update(cambios)
+
+                else:
                     return
 
-                operacion.update(cambios)
                 guardar_operaciones(operaciones)
 
                 return
 
 
+
 def verificar_operacion(operacion):
     """
-    Consulta Mercado Pago y procesa los pagos aprobados.
+    Consulta Mercado Pago y procesa los pagos.
+    Controla la vigencia configurable de cada operación.
     """
 
     referencia = operacion["external_reference"]
+    estado_actual = operacion.get("status", "pending")
 
+    # Obtener vigencia configurada
+    vigencia = obtener_vigencia_operacion()
+
+    fecha_creacion = datetime.fromisoformat(
+        operacion["created_at"]
+    )
+
+    if fecha_creacion.tzinfo is None:
+        fecha_creacion = fecha_creacion.replace(
+            tzinfo=timezone.utc
+        )
+
+    fecha_limite = fecha_creacion + timedelta(minutes=vigencia)
+    ahora = datetime.now(timezone.utc)
+
+    # Consultar pagos de Mercado Pago
     pagos = buscar_pagos(
         referencia,
         operacion["created_at"]
     )
+
+    if isinstance(pagos, dict):
+        pagos = pagos.get("results", [])
+
+    # Verificar referencia exacta
+    pagos = [
+        pago for pago in pagos
+        if pago.get("external_reference") == referencia
+    ]
 
     pagos_aprobados = [
         pago for pago in pagos
         if pago.get("status") == "approved"
     ]
 
-    # CASO 1: No hay pagos aprobados.
-    if not pagos_aprobados:
-        return
-
-    # CASO 2: Hay más de un pago aprobado.
+    # CASO 1: Varios pagos aprobados
     if len(pagos_aprobados) > 1:
 
         identificadores = [
@@ -393,10 +456,16 @@ def verificar_operacion(operacion):
             for pago in pagos_aprobados
         ]
 
+        nuevo_estado = (
+            "review_required"
+            if estado_actual == "expired"
+            else "multiple_approved"
+        )
+
         actualizar_operacion(
             referencia,
             {
-                "status": "multiple_approved",
+                "status": nuevo_estado,
                 "payment_ids": identificadores,
                 "review_reason": (
                     "Se detectaron varios pagos aprobados "
@@ -413,68 +482,242 @@ def verificar_operacion(operacion):
 
         return
 
-    # CASO 3: Existe exactamente un pago aprobado.
-    pago = pagos_aprobados[0]
+    # CASO 2: Existe exactamente un pago aprobado
+    if len(pagos_aprobados) == 1:
 
-    valido, motivo = validar_pago(pago, operacion)
+        pago = pagos_aprobados[0]
 
-    if not valido:
+        valido, motivo = validar_pago(pago, operacion)
+
+        if not valido:
+
+            actualizar_operacion(
+                referencia,
+                {
+                    "status": "review_required",
+                    "payment_id": str(pago.get("id")),
+                    "review_reason": motivo
+                }
+            )
+
+            print(
+                "\n[REVISION MANUAL]"
+                f"\nReferencia: {referencia}"
+                f"\nMotivo: {motivo}"
+            )
+
+            return
+
+        # Si la operación ya estaba vencida,
+        # nunca habilitar automáticamente el box.
+        if estado_actual == "expired":
+
+            actualizar_operacion(
+                referencia,
+                {
+                    "status": "review_required",
+                    "payment_id": str(pago.get("id")),
+                    "review_reason": (
+                        "Se detectó un pago aprobado "
+                        "asociado a una operación ya vencida. "
+                        "Requiere revisión manual."
+                    )
+                }
+            )
+
+            print(
+                "\n[ALERTA] PAGO TARDIO"
+                f"\nReferencia: {referencia}"
+                f"\nPayment ID: {pago.get('id')}"
+            )
+
+            return
+
+        # Verificar cuándo fue aprobado el pago
+        fecha_aprobacion = pago.get("date_approved")
+
+        fecha_aprobacion = (
+            datetime.fromisoformat(
+                fecha_aprobacion.replace("Z", "+00:00")
+            )
+            if fecha_aprobacion
+            else None
+        )
+
+        if (
+            fecha_aprobacion is None
+            or fecha_aprobacion > fecha_limite
+        ):
+
+            actualizar_operacion(
+                referencia,
+                {
+                    "status": "review_required",
+                    "payment_id": str(pago.get("id")),
+                    "review_reason": (
+                        "Pago aprobado fuera de la vigencia "
+                        "configurada o sin fecha de aprobación "
+                        "verificable."
+                    )
+                }
+            )
+
+            print(
+                "\n[REVISION MANUAL] PAGO FUERA DE VIGENCIA"
+                f"\nReferencia: {referencia}"
+                f"\nPayment ID: {pago.get('id')}"
+            )
+
+            return
+
+        # CASO 3: Pago aprobado y validado dentro del plazo
+        actualizar_operacion(
+            referencia,
+            {
+                "status": "approved",
+                "payment_id": str(pago.get("id")),
+                "approved_at": pago.get("date_approved"),
+                "payment_status_detail": pago.get("status_detail")
+            }
+        )
+
+        print(
+            "\n===================================="
+            "\n       PAGO APROBADO"
+            "\n===================================="
+            f"\nBox: {operacion['box_nombre']}"
+            f"\nReferencia: {referencia}"
+            f"\nImporte: ${operacion['amount']:.2f}"
+            f"\nPayment ID: {pago.get('id')}"
+            "\n====================================\n"
+        )
+
+        return
+
+    # CASO 4: Existe un pago todavía en proceso
+    pagos_en_proceso = [
+        pago for pago in pagos
+        if pago.get("status") in ("pending", "in_process")
+    ]
+
+    if pagos_en_proceso:
+
+        if estado_actual == "expired":
+
+            actualizar_operacion(
+                referencia,
+                {
+                    "status": "review_required",
+                    "review_reason": (
+                        "Se detectó un pago pendiente o en proceso "
+                        "asociado a una operación vencida."
+                    )
+                }
+            )
+
+        # Mientras exista un pago en proceso,
+        # no cerrar automáticamente la operación.
+        return
+
+    # CASO 5: Estados de pago desconocidos
+    estados_terminales = {"rejected", "cancelled"}
+
+    estados_desconocidos = [
+        pago for pago in pagos
+        if pago.get("status") not in estados_terminales
+    ]
+
+    if estados_desconocidos:
 
         actualizar_operacion(
             referencia,
             {
                 "status": "review_required",
-                "payment_id": str(pago.get("id")),
-                "review_reason": motivo
+                "review_reason": (
+                    "Se encontraron pagos con estados que "
+                    "requieren revisión manual."
+                )
             }
-        )
-
-        print(
-            "\n[REVISION MANUAL]"
-            f"\nReferencia: {referencia}"
-            f"\nMotivo: {motivo}"
         )
 
         return
 
-    # CASO 4: Pago aprobado y validado.
-    actualizar_operacion(
-        referencia,
-        {
-            "status": "approved",
-            "payment_id": str(pago.get("id")),
-            "approved_at": pago.get("date_approved"),
-            "payment_status_detail": pago.get("status_detail")
-        }
-    )
+    # CASO 6: Operación ya vencida
+    if estado_actual == "expired":
+        return
 
-    print(
-        "\n===================================="
-        "\n       PAGO APROBADO"
-        "\n===================================="
-        f"\nBox: {operacion['box_nombre']}"
-        f"\nReferencia: {referencia}"
-        f"\nImporte: ${operacion['amount']:.2f}"
-        f"\nPayment ID: {pago.get('id')}"
-        "\n====================================\n"
-    )
+    # CASO 7: No hay pagos pendientes ni aprobados.
+    # Comprobar si transcurrieron los minutos configurados.
+    if ahora >= fecha_limite:
+
+        actualizar_operacion(
+            referencia,
+            {
+                "status": "expired",
+                "expired_at": ahora.isoformat(),
+                "expiration_reason": (
+                    f"Se superó la vigencia de {vigencia} minutos "
+                    "sin registrar un pago aprobado o en proceso."
+                ),
+                "payment_ids": [
+                    str(pago.get("id"))
+                    for pago in pagos
+                ]
+            }
+        )
+
+        print(
+            "\n[OPERACION VENCIDA]"
+            f"\nBox: {operacion.get('box_nombre')}"
+            f"\nReferencia: {referencia}"
+            f"\nVigencia: {vigencia} minutos"
+        )
+
 
 
 def ejecutar_verificacion():
     """
-    Obtiene una copia de las operaciones pendientes
-    y consulta cada una individualmente.
+    Verifica operaciones pendientes y controla pagos tardíos
+    de operaciones vencidas durante las últimas 24 horas.
     """
 
     with lock_operaciones:
 
         operaciones = cargar_operaciones()
 
-        pendientes = [
-            operacion.copy()
-            for operacion in operaciones
-            if operacion.get("status") == "pending"
-        ]
+        ahora = datetime.now(timezone.utc)
+
+        pendientes = []
+
+        for operacion in operaciones:
+
+            estado = operacion.get("status")
+
+            if estado == "pending":
+                pendientes.append(operacion.copy())
+
+            elif estado == "expired":
+
+                fecha_vencimiento = operacion.get("expired_at")
+
+                if not fecha_vencimiento:
+                    continue
+
+                fecha_vencimiento = datetime.fromisoformat(
+                    fecha_vencimiento
+                )
+
+                if fecha_vencimiento.tzinfo is None:
+                    fecha_vencimiento = fecha_vencimiento.replace(
+                        tzinfo=timezone.utc
+                    )
+
+                horas_transcurridas = (
+                    ahora - fecha_vencimiento
+                ).total_seconds() / 3600
+
+                if horas_transcurridas <= 24:
+                    pendientes.append(operacion.copy())
 
     for operacion in pendientes:
 
@@ -494,6 +737,7 @@ def ejecutar_verificacion():
                 f"[ERROR VERIFICADOR] "
                 f"{operacion['external_reference']}: {error}"
             )
+
 
 
 def hilo_verificador():
