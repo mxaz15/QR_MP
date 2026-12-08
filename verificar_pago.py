@@ -1,5 +1,4 @@
 
-
 import os
 import json
 import time
@@ -14,62 +13,47 @@ from dotenv import load_dotenv
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
-
 load_dotenv(BASE_DIR / ".env")
 
 ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN")
-MONTO_ESPERADO = Decimal(os.getenv("MONTO_ESPERADO", "15000"))
 INTERVALO = int(os.getenv("INTERVALO_CONSULTA", "5"))
 
 API_URL = "https://api.mercadopago.com/v1/payments/search"
 
-ARCHIVO_ESTADO = BASE_DIR / "pagos_procesados.json"
+ARCHIVO_OPERACIONES = BASE_DIR / "operaciones.json"
 
 if not ACCESS_TOKEN:
-    raise RuntimeError("Falta configurar MP_ACCESS_TOKEN en .env")
+    raise RuntimeError("Falta MP_ACCESS_TOKEN en .env")
 
 
 # ==========================================
-# PERSISTENCIA DE PAGOS
+# PERSISTENCIA
 # ==========================================
 
-def cargar_pagos():
+def cargar_operaciones():
 
-    if not ARCHIVO_ESTADO.exists():
-        return None
+    if not ARCHIVO_OPERACIONES.exists():
+        raise RuntimeError("No existe operaciones.json")
 
-    with open(ARCHIVO_ESTADO, "r", encoding="utf-8") as archivo:
-        datos = json.load(archivo)
-
-    # Compatibilidad con el formato anterior: una lista de IDs
-    if isinstance(datos, list):
-        return set(str(x) for x in datos)
-
-    return set(
-        str(x) for x in datos.get("processed_payment_ids", [])
-    )
+    with open(ARCHIVO_OPERACIONES, "r", encoding="utf-8") as archivo:
+        return json.load(archivo)
 
 
-def guardar_pagos(pagos):
+def guardar_operaciones(operaciones):
 
-    datos = {
-        "processed_payment_ids": sorted(pagos)
-    }
-
-    archivo_temporal = ARCHIVO_ESTADO.with_suffix(".tmp")
+    archivo_temporal = ARCHIVO_OPERACIONES.with_suffix(".tmp")
 
     with open(archivo_temporal, "w", encoding="utf-8") as archivo:
-        json.dump(datos, archivo, indent=4)
+        json.dump(operaciones, archivo, indent=4)
 
-    # Reemplazo atómico del archivo anterior
-    os.replace(archivo_temporal, ARCHIVO_ESTADO)
+    os.replace(archivo_temporal, ARCHIVO_OPERACIONES)
 
 
 # ==========================================
-# CONSULTA A MERCADO PAGO
+# CONSULTAR UNA OPERACION
 # ==========================================
 
-def consultar_pagos():
+def consultar_operacion(referencia):
 
     headers = {
         "Authorization": f"Bearer {ACCESS_TOKEN}",
@@ -80,84 +64,116 @@ def consultar_pagos():
         "sort": "date_last_updated",
         "criteria": "desc",
         "range": "date_last_updated",
-        "begin_date": "NOW-1HOURS",
+        "begin_date": "NOW-24HOURS",
         "end_date": "NOW",
         "status": "approved",
+        "external_reference": referencia,
         "limit": 50,
         "offset": 0
     }
 
     try:
 
-        response = requests.get(
+        respuesta = requests.get(
             API_URL,
             headers=headers,
             params=params,
             timeout=15
         )
 
-        response.raise_for_status()
+        respuesta.raise_for_status()
 
-        return response.json().get("results", [])
+        return respuesta.json().get("results", [])
 
     except requests.RequestException as error:
 
-        print(f"Error consultando Mercado Pago: {error}")
+        print(f"Error consultando referencia {referencia}: {error}")
 
         return None
 
 
 # ==========================================
-# FILTRADO DE PAGOS
+# VALIDAR PAGO
 # ==========================================
 
-def filtrar_pagos(pagos):
+def validar_pago(pago, referencia, operacion):
 
-    resultados = []
+    try:
+        importe_pago = Decimal(str(pago.get("transaction_amount")))
+        importe_esperado = Decimal(str(operacion["amount"]))
+    except Exception:
+        return False
 
-    for pago in pagos:
-
-        monto = Decimal(str(pago.get("transaction_amount", 0)))
-
-        if (
-            pago.get("status") == "approved"
-            and pago.get("currency_id") == "ARS"
-            and monto == MONTO_ESPERADO
-        ):
-
-            resultados.append(pago)
-
-    return resultados
+    return (
+        str(pago.get("external_reference")) == referencia
+        and pago.get("status") == "approved"
+        and pago.get("currency_id") == "ARS"
+        and importe_pago == importe_esperado
+    )
 
 
 # ==========================================
-# PROCESAMIENTO DE PAGOS
+# PROCESAR OPERACIONES PENDIENTES
 # ==========================================
 
-def procesar_pago(pago, pagos_procesados):
+def procesar_operaciones():
 
-    payment_id = str(pago["id"])
+    operaciones = cargar_operaciones()
 
-    # Evitar procesar dos veces el mismo pago
-    if payment_id in pagos_procesados:
-        return
+    for referencia, operacion in operaciones.items():
 
-    # Guardar primero el ID para evitar duplicaciones
-    pagos_procesados.add(payment_id)
+        # Ignorar operaciones ya aprobadas
+        if operacion.get("status") != "pending":
+            continue
 
-    guardar_pagos(pagos_procesados)
+        print(f"\nConsultando operacion: {referencia}")
 
-    print("\n*******************************")
-    print(" NUEVO PAGO APROBADO")
-    print("*******************************")
+        pagos = consultar_operacion(referencia)
 
-    print(f"ID: {payment_id}")
-    print(f"Importe: ${pago['transaction_amount']}")
-    print(f"Estado: {pago['status']}")
-    print(f"Fecha: {pago.get('date_approved')}")
+        # Si falla la API, intentar nuevamente en el
+        # siguiente ciclo sin modificar la operacion
+        if pagos is None:
+            continue
 
-    print("RESULTADO: PAGO VALIDADO")
-    print("*******************************\n")
+        pagos_validos = [
+            pago for pago in pagos
+            if validar_pago(pago, referencia, operacion)
+        ]
+
+        if len(pagos_validos) == 0:
+            print("Pago todavía no aprobado.")
+            continue
+
+        # Si hay más de un pago aprobado para la misma
+        # referencia, no aceptar automáticamente.
+        if len(pagos_validos) > 1:
+
+            operacion["status"] = "multiple_approved"
+            guardar_operaciones(operaciones)
+
+            print("ATENCION: hay varios pagos aprobados")
+            print("Requiere revisión manual.")
+            continue
+
+        pago = pagos_validos[0]
+
+        # Registrar el pago aprobado
+        operacion["status"] = "approved"
+        operacion["payment_id"] = str(pago["id"])
+        operacion["approved_at"] = pago.get("date_approved")
+
+        guardar_operaciones(operaciones)
+
+        print("\n*******************************")
+        print(" PAGO VALIDADO CORRECTAMENTE")
+        print("*******************************")
+        print(f"Operacion: {referencia}")
+        print(f"ID de pago: {pago['id']}")
+        print(f"Importe: ${pago['transaction_amount']}")
+        print(f"Estado: {pago['status']}")
+        print(f"Fecha: {pago.get('date_approved')}")
+        print("RESULTADO: OPERACION APROBADA")
+        print("*******************************\n")
 
 
 # ==========================================
@@ -167,48 +183,18 @@ def procesar_pago(pago, pagos_procesados):
 def main():
 
     print("===================================")
-    print(" SISTEMA DE VALIDACION DE PAGOS")
+    print(" VALIDADOR DE OPERACIONES")
     print("===================================")
 
-    print(f"Importe esperado: ${MONTO_ESPERADO}")
-    print("Consultando Mercado Pago...")
+    print("Consultando operaciones pendientes...")
 
-    pagos_procesados = cargar_pagos()
-
-    # Primera ejecución: establecer referencia inicial
-    if not pagos_procesados:
-
-        pagos_iniciales = consultar_pagos()
-
-        if pagos_iniciales is None:
-            raise RuntimeError("No se pudo consultar Mercado Pago")
-
-        pagos_procesados = {
-            str(pago["id"])
-            for pago in filtrar_pagos(pagos_iniciales)
-        }
-
-        guardar_pagos(pagos_procesados)
-
-        print("Referencia inicial establecida.")
-        print("Esperando nuevos pagos...")
-
-    else:
-
-        print(f"Pagos previamente registrados: {len(pagos_procesados)}")
-        print("Esperando nuevos pagos...")
-
-    # Consulta continua
     while True:
 
-        pagos = consultar_pagos()
+        try:
+            procesar_operaciones()
 
-        if pagos is not None:
-
-            pagos_validos = filtrar_pagos(pagos)
-
-            for pago in pagos_validos:
-                procesar_pago(pago, pagos_procesados)
+        except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+            print(f"Error procesando operaciones: {error}")
 
         time.sleep(INTERVALO)
 
