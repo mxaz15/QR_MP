@@ -5,7 +5,8 @@ import secrets
 import threading
 import uuid
 import time
-from datetime import datetime, timezone
+import sys
+from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -89,10 +90,15 @@ def guardar_operaciones(operaciones):
 # MERCADO PAGO
 # --------------------------------------------------
 
+
 def crear_preferencia(box, monto, referencia):
 
     if not ACCESS_TOKEN:
         raise RuntimeError("No se encontró MP_ACCESS_TOKEN en el archivo .env")
+
+    # Fecha y hora de creación y vencimiento
+    ahora = datetime.now().astimezone()
+    vencimiento = ahora + timedelta(minutes=10)
 
     datos = {
         "items": [
@@ -103,7 +109,12 @@ def crear_preferencia(box, monto, referencia):
                 "unit_price": float(monto)
             }
         ],
-        "external_reference": referencia
+        "external_reference": referencia,
+
+        # Vigencia de la preferencia: 10 minutos
+        "expires": True,
+        "expiration_date_from": ahora.isoformat(timespec="milliseconds"),
+        "expiration_date_to": vencimiento.isoformat(timespec="milliseconds")
     }
 
     encabezados = {
@@ -131,6 +142,7 @@ def crear_preferencia(box, monto, referencia):
         raise RuntimeError("Mercado Pago no devolvió una URL de pago.")
 
     return resultado, url_pago
+
 
 
 def buscar_pagos(referencia, created_at):
@@ -190,6 +202,116 @@ def buscar_pagos(referencia, created_at):
 
     return pagos
 
+
+
+def consultar_preferencia(preference_id):
+    """Consulta el estado de una preferencia en Mercado Pago."""
+
+    token = os.getenv("MP_ACCESS_TOKEN")
+
+    if not token:
+        raise Exception("No se encontró MP_ACCESS_TOKEN en .env")
+
+    url = f"https://api.mercadopago.com/checkout/preferences/{preference_id}"
+
+    headers = {
+        "Authorization": f"Bearer {token}"
+    }
+
+    respuesta = requests.get(
+        url,
+        headers=headers,
+        timeout=15
+    )
+
+    respuesta.raise_for_status()
+
+    return respuesta.json()
+
+
+
+def conciliar_operaciones_pendientes():
+
+    archivo_operaciones = BASE_DIR / "operaciones.json"
+
+    print("\n====================================")
+    print(" CONCILIACION DE OPERACIONES")
+    print("====================================")
+
+    with lock_operaciones:
+        try:
+            with open(archivo_operaciones, "r", encoding="utf-8") as archivo:
+                operaciones = json.load(archivo)
+        except Exception as e:
+            print(f"Error leyendo operaciones.json: {e}")
+            return
+
+        pendientes = [
+            op.copy()
+            for op in operaciones
+            if op.get("status") == "pending"
+        ]
+
+    print(f"Operaciones pendientes encontradas: {len(pendientes)}")
+
+    for operacion in pendientes:
+
+        referencia = operacion.get("external_reference")
+        created_at = operacion.get("created_at")
+        preference_id = operacion.get("preference_id")
+
+        print("\n------------------------------------")
+        print(f"Box: {operacion.get('box_nombre', operacion.get('box_id'))}")
+        print(f"Referencia: {referencia}")
+        print(f"Importe esperado: ${operacion.get('amount')}")
+
+        # Consultar pagos
+        try:
+            pagos = buscar_pagos(referencia, created_at)
+
+            if isinstance(pagos, dict):
+                pagos = pagos.get("results", [])
+
+            pagos = [
+                pago for pago in pagos
+                if pago.get("external_reference") == referencia
+            ]
+
+            print(f"Pagos encontrados: {len(pagos)}")
+
+            for pago in pagos:
+                print(f"  Payment ID: {pago.get('id')}")
+                print(f"  Estado: {pago.get('status')}")
+                print(f"  Detalle: {pago.get('status_detail')}")
+                print(f"  Importe: ${pago.get('transaction_amount')}")
+                print(f"  Moneda: {pago.get('currency_id')}")
+
+        except Exception as e:
+            print(f"Error consultando pagos: {e}")
+
+        # Consultar preferencia
+        try:
+            if preference_id:
+                preferencia = consultar_preferencia(preference_id)
+
+                print("\nEstado de la preferencia:")
+                print(f"  Preference ID: {preference_id}")
+                print(
+                    f"  Preference expired: "
+                    f"{preferencia.get('preference_expired')}"
+                )
+                print(
+                    f"  Fecha de vencimiento: "
+                    f"{preferencia.get('expiration_date_to')}"
+                )
+
+        except Exception as e:
+            print(f"Error consultando preferencia: {e}")
+
+    print("\n====================================")
+    print(" FIN DE LA CONCILIACION")
+    print(" No se modificó operaciones.json")
+    print("====================================")
 
 
 def validar_pago(pago, operacion):
@@ -589,23 +711,19 @@ def iniciar_pago():
 
 if __name__ == "__main__":
 
-    config = cargar_configuracion()
+    if "--conciliar" in sys.argv:
 
-    # Iniciar verificador de pagos en segundo plano.
-    iniciar_verificador()
+        conciliar_operaciones_pendientes()
 
-    host = config["servidor"].get("host", "127.0.0.1")
-    puerto = config["servidor"].get("puerto", 5000)
+    else:
 
-    print("\n====================================")
-    print(" SISTEMA DE PAGOS - LAVADERO")
-    print("====================================")
-    print(f"Servidor: http://{host}:{puerto}")
-    print("Servidor iniciado. Esperando clientes...\n")
+        config = cargar_configuracion()
 
-    app.run(
-        host=host,
-        port=puerto,
-        debug=False,
-        use_reloader=False
-    )
+        iniciar_verificador()
+
+        app.run(
+            host=config["servidor"]["host"],
+            port=config["servidor"]["puerto"],
+            debug=False,
+            use_reloader=False
+        )
