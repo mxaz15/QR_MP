@@ -1,4 +1,5 @@
 
+
 import os
 import json
 import time
@@ -9,10 +10,12 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 # ==========================================
-# CONFIGURACIÓN
+# CONFIGURACION
 # ==========================================
 
-load_dotenv()
+BASE_DIR = Path(__file__).resolve().parent
+
+load_dotenv(BASE_DIR / ".env")
 
 ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN")
 MONTO_ESPERADO = Decimal(os.getenv("MONTO_ESPERADO", "15000"))
@@ -20,33 +23,50 @@ INTERVALO = int(os.getenv("INTERVALO_CONSULTA", "5"))
 
 API_URL = "https://api.mercadopago.com/v1/payments/search"
 
-ARCHIVO_ESTADO = Path("pagos_procesados.json")
+ARCHIVO_ESTADO = BASE_DIR / "pagos_procesados.json"
 
 if not ACCESS_TOKEN:
-    raise RuntimeError("Falta configurar MP_ACCESS_TOKEN")
+    raise RuntimeError("Falta configurar MP_ACCESS_TOKEN en .env")
 
 
 # ==========================================
-# PERSISTENCIA LOCAL DE PAGOS PROCESADOS
+# PERSISTENCIA DE PAGOS
 # ==========================================
 
 def cargar_pagos():
 
-    if ARCHIVO_ESTADO.exists():
-        with open(ARCHIVO_ESTADO, "r") as archivo:
-            return set(json.load(archivo))
+    if not ARCHIVO_ESTADO.exists():
+        return None
 
-    return None
+    with open(ARCHIVO_ESTADO, "r", encoding="utf-8") as archivo:
+        datos = json.load(archivo)
+
+    # Compatibilidad con el formato anterior: una lista de IDs
+    if isinstance(datos, list):
+        return set(str(x) for x in datos)
+
+    return set(
+        str(x) for x in datos.get("processed_payment_ids", [])
+    )
 
 
 def guardar_pagos(pagos):
 
-    with open(ARCHIVO_ESTADO, "w") as archivo:
-        json.dump(sorted(pagos), archivo, indent=4)
+    datos = {
+        "processed_payment_ids": sorted(pagos)
+    }
+
+    archivo_temporal = ARCHIVO_ESTADO.with_suffix(".tmp")
+
+    with open(archivo_temporal, "w", encoding="utf-8") as archivo:
+        json.dump(datos, archivo, indent=4)
+
+    # Reemplazo atómico del archivo anterior
+    os.replace(archivo_temporal, ARCHIVO_ESTADO)
 
 
 # ==========================================
-# CONSULTAR MERCADO PAGO
+# CONSULTA A MERCADO PAGO
 # ==========================================
 
 def consultar_pagos():
@@ -83,11 +103,12 @@ def consultar_pagos():
     except requests.RequestException as error:
 
         print(f"Error consultando Mercado Pago: {error}")
+
         return None
 
 
 # ==========================================
-# FILTRAR PAGOS APROBADOS
+# FILTRADO DE PAGOS
 # ==========================================
 
 def filtrar_pagos(pagos):
@@ -103,9 +124,40 @@ def filtrar_pagos(pagos):
             and pago.get("currency_id") == "ARS"
             and monto == MONTO_ESPERADO
         ):
+
             resultados.append(pago)
 
     return resultados
+
+
+# ==========================================
+# PROCESAMIENTO DE PAGOS
+# ==========================================
+
+def procesar_pago(pago, pagos_procesados):
+
+    payment_id = str(pago["id"])
+
+    # Evitar procesar dos veces el mismo pago
+    if payment_id in pagos_procesados:
+        return
+
+    # Guardar primero el ID para evitar duplicaciones
+    pagos_procesados.add(payment_id)
+
+    guardar_pagos(pagos_procesados)
+
+    print("\n*******************************")
+    print(" NUEVO PAGO APROBADO")
+    print("*******************************")
+
+    print(f"ID: {payment_id}")
+    print(f"Importe: ${pago['transaction_amount']}")
+    print(f"Estado: {pago['status']}")
+    print(f"Fecha: {pago.get('date_approved')}")
+
+    print("RESULTADO: PAGO VALIDADO")
+    print("*******************************\n")
 
 
 # ==========================================
@@ -123,17 +175,13 @@ def main():
 
     pagos_procesados = cargar_pagos()
 
-    # Primera ejecución: establecer una referencia
-    # para no activar el sistema por pagos anteriores.
-
-    if pagos_procesados is None:
+    # Primera ejecución: establecer referencia inicial
+    if not pagos_procesados:
 
         pagos_iniciales = consultar_pagos()
 
         if pagos_iniciales is None:
-            raise RuntimeError(
-                "No se pudo inicializar la consulta"
-            )
+            raise RuntimeError("No se pudo consultar Mercado Pago")
 
         pagos_procesados = {
             str(pago["id"])
@@ -145,6 +193,12 @@ def main():
         print("Referencia inicial establecida.")
         print("Esperando nuevos pagos...")
 
+    else:
+
+        print(f"Pagos previamente registrados: {len(pagos_procesados)}")
+        print("Esperando nuevos pagos...")
+
+    # Consulta continua
     while True:
 
         pagos = consultar_pagos()
@@ -154,29 +208,7 @@ def main():
             pagos_validos = filtrar_pagos(pagos)
 
             for pago in pagos_validos:
-
-                payment_id = str(pago["id"])
-
-                if payment_id not in pagos_procesados:
-
-                    pagos_procesados.add(payment_id)
-
-                    guardar_pagos(pagos_procesados)
-
-                    print("\n*******************************")
-                    print(" NUEVO PAGO APROBADO")
-                    print("*******************************")
-
-                    print(f"ID: {payment_id}")
-                    print(f"Importe: ${pago['transaction_amount']}")
-                    print(f"Estado: {pago['status']}")
-                    print(f"Fecha: {pago.get('date_approved')}")
-
-                    print("RESULTADO: PAGO VALIDADO")
-                    print("*******************************\n")
-
-                    # En el futuro:
-                    # activar_salida_esp32()
+                procesar_pago(pago, pagos_procesados)
 
         time.sleep(INTERVALO)
 
