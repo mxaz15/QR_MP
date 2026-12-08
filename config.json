@@ -1,0 +1,31 @@
+
+{
+    "boxes": [
+        {
+            "id": "BOX01",
+            "nombre": "Box 1",
+            "activo": true
+        },
+        {
+            "id": "BOX02",
+            "nombre": "Box 2",
+            "activo": true
+        },
+        {
+            "id": "BOX03",
+            "nombre": "Box 3",
+            "activo": true
+        }
+    ],
+    "mercadopago": {
+        "moneda": "ARS",
+        "monto": 15000
+    },
+    "servidor": {
+        "host": "127.0.0.1",
+        "puerto": 5000
+    },
+    "verificacion": {
+        "intervalo_consulta": 5
+    }
+}

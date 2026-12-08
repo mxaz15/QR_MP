@@ -6,7 +6,7 @@ import requests
 import qrcode
 
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
 # ==========================================
@@ -19,6 +19,8 @@ load_dotenv(BASE_DIR / ".env")
 ACCESS_TOKEN = os.getenv("MP_ACCESS_TOKEN")
 MONTO = float(os.getenv("MONTO_ESPERADO", "15000"))
 
+VIGENCIA_MINUTOS = 10
+
 ARCHIVO_OPERACIONES = BASE_DIR / "operaciones.json"
 
 if not ACCESS_TOKEN:
@@ -26,12 +28,15 @@ if not ACCESS_TOKEN:
 
 
 # ==========================================
-# GENERAR IDENTIFICADOR UNICO
+# GENERAR IDENTIFICADOR Y VENCIMIENTO
 # ==========================================
+
+ahora = datetime.now().astimezone()
+vencimiento = ahora + timedelta(minutes=VIGENCIA_MINUTOS)
 
 referencia = (
     "LAV-"
-    + datetime.now().strftime("%Y%m%d%H%M%S")
+    + ahora.strftime("%Y%m%d%H%M%S")
     + "-"
     + uuid.uuid4().hex[:8].upper()
 )
@@ -41,10 +46,12 @@ print(" GENERADOR DE QR POR OPERACION")
 print("===================================")
 print("Referencia:", referencia)
 print("Importe: $", MONTO)
+print("Vigencia:", VIGENCIA_MINUTOS, "minutos")
+print("Vence:", vencimiento.isoformat())
 
 
 # ==========================================
-# CREAR PREFERENCIA
+# CREAR PREFERENCIA EN MERCADO PAGO
 # ==========================================
 
 url = "https://api.mercadopago.com/checkout/preferences"
@@ -63,22 +70,33 @@ datos = {
             "currency_id": "ARS"
         }
     ],
-    "external_reference": referencia
+    "external_reference": referencia,
+
+    # Vigencia de la preferencia
+    "expires": True,
+    "expiration_date_from": ahora.isoformat(timespec="milliseconds"),
+    "expiration_date_to": vencimiento.isoformat(timespec="milliseconds")
 }
 
 print("\nCreando preferencia de pago...")
 
-respuesta = requests.post(
-    url,
-    headers=headers,
-    json=datos,
-    timeout=20
-)
+try:
+    respuesta = requests.post(
+        url,
+        headers=headers,
+        json=datos,
+        timeout=20
+    )
 
-if not respuesta.ok:
-    print("Error de Mercado Pago:", respuesta.status_code)
-    print(respuesta.text)
     respuesta.raise_for_status()
+
+except requests.RequestException as error:
+    print("Error creando preferencia:", error)
+
+    if error.response is not None:
+        print(error.response.text)
+
+    raise
 
 preferencia = respuesta.json()
 
@@ -86,6 +104,7 @@ LINK_PAGO = (
     preferencia.get("sandbox_init_point")
     or preferencia["init_point"]
 )
+
 
 # ==========================================
 # GUARDAR OPERACION
@@ -103,7 +122,8 @@ operaciones[referencia] = {
     "amount": MONTO,
     "status": "pending",
     "payment_id": None,
-    "created_at": datetime.now().isoformat()
+    "created_at": ahora.isoformat(),
+    "expires_at": vencimiento.isoformat()
 }
 
 archivo_temporal = ARCHIVO_OPERACIONES.with_suffix(".tmp")
@@ -115,15 +135,24 @@ os.replace(archivo_temporal, ARCHIVO_OPERACIONES)
 
 
 # ==========================================
-# GENERAR QR
+# GENERAR QR UNICO
 # ==========================================
 
 qr = qrcode.make(LINK_PAGO)
 
-qr.save(BASE_DIR / "codigo_qr.png")
+nombre_qr = f"qr_{referencia}.png"
+ruta_qr = BASE_DIR / nombre_qr
+
+qr.save(ruta_qr)
+
+
+# ==========================================
+# RESULTADO
+# ==========================================
 
 print("\nPreferencia creada correctamente.")
 print("ID preferencia:", preferencia["id"])
 print("Referencia:", referencia)
-print("QR generado: codigo_qr.png")
+print("QR generado:", nombre_qr)
+print("Vencimiento:", vencimiento.isoformat())
 print("\nOperacion registrada correctamente.")

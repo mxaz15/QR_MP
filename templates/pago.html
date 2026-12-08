@@ -1,0 +1,106 @@
+
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pago de lavado</title>
+
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #f2f4f7;
+            margin: 0;
+            padding: 25px;
+            text-align: center;
+        }
+
+        .contenedor {
+            background: white;
+            max-width: 420px;
+            margin: 50px auto;
+            padding: 30px 20px;
+            border-radius: 14px;
+            box-shadow: 0 3px 15px #00000018;
+        }
+
+        h1 {
+            color: #222;
+            font-size: 25px;
+        }
+
+        .box {
+            color: #555;
+            font-size: 19px;
+            margin: 25px 0;
+        }
+
+        .importe {
+            font-size: 34px;
+            font-weight: bold;
+            color: #009ee3;
+            margin: 25px 0;
+        }
+
+        button {
+            background: #009ee3;
+            color: white;
+            border: none;
+            padding: 16px;
+            width: 100%;
+            border-radius: 8px;
+            font-size: 18px;
+            font-weight: bold;
+            cursor: pointer;
+        }
+
+        button:hover {
+            background: #007eb5;
+        }
+
+        .aclaracion {
+            color: #777;
+            font-size: 13px;
+            margin-top: 22px;
+        }
+    </style>
+</head>
+
+<body>
+
+    <div class="contenedor">
+
+        <h1>Lavadero de autos</h1>
+
+        <div class="box">
+            {{ box.nombre }}
+        </div>
+
+        <p>Importe del servicio</p>
+
+        <div class="importe">
+            $ {{ "{:,.0f}".format(monto).replace(",", ".") }}
+        </div>
+
+        <form action="/iniciar-pago" method="POST">
+
+            <input type="hidden" name="box_id"
+                   value="{{ box.id }}">
+
+            <input type="hidden" name="request_id"
+                   value="{{ request_id }}">
+
+            <button type="submit">
+                PAGAR CON MERCADO PAGO
+            </button>
+
+        </form>
+
+        <div class="aclaracion">
+            Serás redirigido a Mercado Pago para completar el pago.
+        </div>
+
+    </div>
+
+</body>
+</html>

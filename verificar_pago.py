@@ -6,7 +6,9 @@ import requests
 
 from decimal import Decimal
 from pathlib import Path
+from datetime import datetime
 from dotenv import load_dotenv
+from datetime import datetime, timedelta
 
 # ==========================================
 # CONFIGURACION
@@ -47,6 +49,44 @@ def guardar_operaciones(operaciones):
         json.dump(operaciones, archivo, indent=4)
 
     os.replace(archivo_temporal, ARCHIVO_OPERACIONES)
+
+
+# ==========================================
+# MANEJO DE FECHAS
+# ==========================================
+
+def convertir_fecha(fecha):
+
+    if not fecha:
+        return None
+
+    try:
+        resultado = datetime.fromisoformat(fecha)
+
+        # Compatibilidad con fechas antiguas sin zona horaria
+        if resultado.tzinfo is None:
+            resultado = resultado.astimezone()
+
+        return resultado
+
+    except (ValueError, TypeError):
+        return None
+
+
+def obtener_vencimiento(operacion):
+
+    vencimiento = convertir_fecha(operacion.get("expires_at"))
+
+    if vencimiento:
+        return vencimiento
+
+    # Compatibilidad con operaciones anteriores
+    creada = convertir_fecha(operacion.get("created_at"))
+
+    if creada:
+        return creada + timedelta(minutes=10)
+
+    return None
 
 
 # ==========================================
@@ -113,25 +153,28 @@ def validar_pago(pago, referencia, operacion):
 
 
 # ==========================================
-# PROCESAR OPERACIONES PENDIENTES
+# PROCESAR OPERACIONES
 # ==========================================
 
 def procesar_operaciones():
 
     operaciones = cargar_operaciones()
+    ahora = datetime.now().astimezone()
 
     for referencia, operacion in operaciones.items():
 
-        # Ignorar operaciones ya aprobadas
-        if operacion.get("status") != "pending":
+        estado = operacion.get("status")
+
+        # Solo seguimos controlando pendientes y vencidas.
+        # Las aprobadas o revisadas no se reprocesan.
+        if estado not in ("pending", "expired"):
             continue
 
         print(f"\nConsultando operacion: {referencia}")
 
         pagos = consultar_operacion(referencia)
 
-        # Si falla la API, intentar nuevamente en el
-        # siguiente ciclo sin modificar la operacion
+        # Si falla la API, no modificar el estado.
         if pagos is None:
             continue
 
@@ -140,40 +183,117 @@ def procesar_operaciones():
             if validar_pago(pago, referencia, operacion)
         ]
 
-        if len(pagos_validos) == 0:
-            print("Pago todavía no aprobado.")
-            continue
+        # ------------------------------------------
+        # MAS DE UN PAGO APROBADO
+        # ------------------------------------------
 
-        # Si hay más de un pago aprobado para la misma
-        # referencia, no aceptar automáticamente.
         if len(pagos_validos) > 1:
 
             operacion["status"] = "multiple_approved"
+            operacion["review_reason"] = (
+                "Se encontraron varios pagos aprobados "
+                "para la misma referencia."
+            )
+
             guardar_operaciones(operaciones)
 
-            print("ATENCION: hay varios pagos aprobados")
-            print("Requiere revisión manual.")
+            print("ATENCION: multiples pagos aprobados.")
+            print("Requiere revision manual.")
             continue
 
-        pago = pagos_validos[0]
+        # ------------------------------------------
+        # UN PAGO APROBADO
+        # ------------------------------------------
 
-        # Registrar el pago aprobado
-        operacion["status"] = "approved"
-        operacion["payment_id"] = str(pago["id"])
-        operacion["approved_at"] = pago.get("date_approved")
+        if len(pagos_validos) == 1:
 
-        guardar_operaciones(operaciones)
+            pago = pagos_validos[0]
 
-        print("\n*******************************")
-        print(" PAGO VALIDADO CORRECTAMENTE")
-        print("*******************************")
-        print(f"Operacion: {referencia}")
-        print(f"ID de pago: {pago['id']}")
-        print(f"Importe: ${pago['transaction_amount']}")
-        print(f"Estado: {pago['status']}")
-        print(f"Fecha: {pago.get('date_approved')}")
-        print("RESULTADO: OPERACION APROBADA")
-        print("*******************************\n")
+            fecha_pago = convertir_fecha(pago.get("date_approved"))
+            vencimiento = obtener_vencimiento(operacion)
+
+            operacion["payment_id"] = str(pago["id"])
+            operacion["approved_at"] = pago.get("date_approved")
+
+            # No podemos determinar si fue antes o después
+            # del vencimiento.
+            if fecha_pago is None or vencimiento is None:
+
+                operacion["status"] = "review_required"
+                operacion["review_reason"] = (
+                    "No se pudo determinar la fecha del pago "
+                    "o el vencimiento de la operacion."
+                )
+
+                guardar_operaciones(operaciones)
+
+                print("PAGO APROBADO: requiere revision manual.")
+                continue
+
+            # Pago realizado dentro de la vigencia.
+            if fecha_pago <= vencimiento:
+
+                operacion["status"] = "approved"
+                operacion.pop("review_reason", None)
+
+                guardar_operaciones(operaciones)
+
+                print("\n*******************************")
+                print(" PAGO VALIDADO CORRECTAMENTE")
+                print("*******************************")
+                print(f"Operacion: {referencia}")
+                print(f"ID de pago: {pago['id']}")
+                print(f"Importe: ${pago['transaction_amount']}")
+                print(f"Estado: {pago['status']}")
+                print(f"Fecha: {pago.get('date_approved')}")
+                print("RESULTADO: OPERACION APROBADA")
+                print("*******************************\n")
+
+            else:
+
+                operacion["status"] = "review_required"
+                operacion["review_reason"] = (
+                    "El pago fue aprobado después del vencimiento."
+                )
+
+                guardar_operaciones(operaciones)
+
+                print("\n!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+                print(" PAGO APROBADO FUERA DE VIGENCIA")
+                print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!")
+                print(f"Operacion: {referencia}")
+                print(f"ID de pago: {pago['id']}")
+                print(f"Fecha de pago: {fecha_pago.isoformat()}")
+                print(f"Vencimiento: {vencimiento.isoformat()}")
+                print("RESULTADO: REQUIERE REVISION MANUAL")
+                print("!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!\n")
+
+            continue
+
+        # ------------------------------------------
+        # SIN PAGOS APROBADOS
+        # ------------------------------------------
+
+        if estado == "pending":
+
+            vencimiento = obtener_vencimiento(operacion)
+
+            if vencimiento and ahora >= vencimiento:
+
+                operacion["status"] = "expired"
+
+                guardar_operaciones(operaciones)
+
+                print("OPERACION VENCIDA.")
+                print("No se detecto ningun pago aprobado.")
+
+            else:
+                print("Pago todavia no aprobado.")
+
+        else:
+            # Sigue vencida. La mantenemos bajo consulta
+            # para detectar posibles pagos tardios.
+            print("Operacion vencida. Sin pagos aprobados.")
 
 
 # ==========================================
@@ -186,7 +306,8 @@ def main():
     print(" VALIDADOR DE OPERACIONES")
     print("===================================")
 
-    print("Consultando operaciones pendientes...")
+    print("Vigencia de QR: 10 minutos")
+    print("Consultando operaciones...")
 
     while True:
 
