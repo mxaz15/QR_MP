@@ -25,8 +25,11 @@
         "host": "127.0.0.1",
         "puerto": 5000
     },
+    "reservas": {
+    "duracion_reserva_minutos": 2
+    },
     "verificacion": {
     "intervalo_consulta": 5,
-    "vigencia_operacion_minutos": 10
+    "vigencia_operacion_minutos": 2
 }
 }

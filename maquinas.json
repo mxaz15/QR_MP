@@ -1,17 +1,25 @@
-
 {
     "maquinas": [
         {
             "box_id": "BOX01",
-            "ocupada": false
+            "estado": "disponible",
+            "request_id": null,
+            "external_reference": null,
+            "reservada_hasta": null
         },
         {
             "box_id": "BOX02",
-            "ocupada": false
+            "estado": "disponible",
+            "request_id": null,
+            "external_reference": null,
+            "reservada_hasta": null
         },
         {
             "box_id": "BOX03",
-            "ocupada": true
+            "estado": "ocupada",
+            "request_id": null,
+            "external_reference": null,
+            "reservada_hasta": null
         }
     ]
 }

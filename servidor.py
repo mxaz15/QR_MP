@@ -14,6 +14,7 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, render_template, request, redirect
 
+
 # --------------------------------------------------
 # RUTAS Y CONFIGURACION
 # --------------------------------------------------
@@ -22,6 +23,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 ARCHIVO_CONFIG = BASE_DIR / "config.json"
 ARCHIVO_OPERACIONES = BASE_DIR / "operaciones.json"
+ARCHIVO_MAQUINAS = BASE_DIR / "maquinas.json"
 ARCHIVO_ENV = BASE_DIR / ".env"
 
 load_dotenv(ARCHIVO_ENV)
@@ -32,6 +34,9 @@ app = Flask(__name__)
 
 # Evita escrituras simultáneas sobre operaciones.json
 lock_operaciones = threading.RLock()
+
+# Evita escrituras simultáneas sobre maquinas.json
+lock_maquinas = threading.RLock()
 
 URL_MP = "https://api.mercadopago.com/checkout/preferences"
 
@@ -85,52 +90,199 @@ def obtener_vigencia_operacion():
         )
 
     return minutos
+
+
+
+
+def obtener_duracion_reserva():
+    """
+    Obtiene la duración de la reserva desde config.json.
+    """
+
+    config = cargar_configuracion()
+
+    minutos = config.get(
+        "reservas", {}
+    ).get("duracion_reserva_minutos", 2)
+
+    minutos = int(minutos)
+
+    if minutos <= 0:
+        raise ValueError(
+            "duracion_reserva_minutos debe ser mayor que cero."
+        )
+
+    return minutos
+
+
+
+def reservar_maquina(
+    box_id,
+    request_id,
+    referencia,
+    reservada_hasta
+):
+    """
+    Reserva un box si está disponible.
+
+    Devuelve True si pudo reservarlo.
+    Devuelve False si ya está reservado u ocupado.
+    """
+
+    with lock_maquinas:
+
+        datos = cargar_maquinas()
+
+        maquina = next(
+            (
+                m for m in datos["maquinas"]
+                if m.get("box_id", "").strip().upper() == box_id
+            ),
+            None
+        )
+
+        if maquina is None:
+            raise ValueError(
+                f"No existe el box {box_id} en maquinas.json."
+            )
+
+        if maquina.get("estado") != "disponible":
+            return False
+
+        maquina["estado"] = "reservada"
+        maquina["request_id"] = request_id
+        maquina["external_reference"] = referencia
+        maquina["reservada_hasta"] = (
+            reservada_hasta.isoformat()
+        )
+
+        guardar_maquinas(datos)
+
+        return True
+
+
+
+
+def liberar_reserva_maquina(referencia):
+    """
+    Libera una máquina únicamente si está reservada
+    por la referencia indicada.
+    """
+
+    with lock_maquinas:
+
+        datos = cargar_maquinas()
+
+        maquina = next(
+            (
+                m for m in datos["maquinas"]
+                if m.get("external_reference") == referencia
+            ),
+            None
+        )
+
+        if maquina is None:
+            return False
+
+        # No liberar una máquina ocupada.
+        if maquina.get("estado") != "reservada":
+            return False
+
+        maquina["estado"] = "disponible"
+        maquina["request_id"] = None
+        maquina["external_reference"] = None
+        maquina["reservada_hasta"] = None
+
+        guardar_maquinas(datos)
+
+        return True
+
 # --------------------------------------------------
 # OPERACIONES.JSON
 # --------------------------------------------------
 
 
+
 def maquina_disponible(box_id):
     """
-    Consulta maquinas.json y devuelve True si el box
-    está disponible y False si está ocupado.
-
-    Si no puede verificar el estado, genera un error.
+    Devuelve True exclusivamente si el box está disponible.
+    Los estados reservada y ocupada bloquean nuevos pagos.
     """
 
-    archivo = BASE_DIR / "maquinas.json"
+    with lock_maquinas:
 
-    with open(archivo, "r", encoding="utf-8") as f:
-        datos = json.load(f)
+        datos = cargar_maquinas()
 
-    maquinas = datos.get("maquinas")
+        maquinas = datos["maquinas"]
 
-    if not isinstance(maquinas, list):
-        raise ValueError(
-            "El archivo maquinas.json no tiene una lista válida."
+        maquina = next(
+            (
+                m for m in maquinas
+                if m.get("box_id", "").strip().upper() == box_id
+            ),
+            None
         )
 
-    maquina = next(
-        (
-            m for m in maquinas
-            if m.get("box_id", "").strip().upper() == box_id
-        ),
-        None
-    )
+        if maquina is None:
+            raise ValueError(
+                f"No existe el box {box_id} en maquinas.json."
+            )
 
-    if maquina is None:
-        raise ValueError(
-            f"No existe el box {box_id} en maquinas.json."
+        estado = maquina.get("estado")
+
+        if estado not in (
+            "disponible",
+            "reservada",
+            "ocupada"
+        ):
+            raise ValueError(
+                f"Estado inválido para {box_id}: {estado}"
+            )
+
+        return estado == "disponible"
+
+def marcar_maquina_ocupada(referencia):
+    """
+    Cambia una máquina de reservada a ocupada
+    únicamente si coincide la external_reference.
+
+    Es idempotente: si ya está ocupada por esa
+    referencia, devuelve True.
+    """
+
+    with lock_maquinas:
+
+        datos = cargar_maquinas()
+
+        maquina = next(
+            (
+                m for m in datos["maquinas"]
+                if m.get("external_reference") == referencia
+            ),
+            None
         )
 
-    ocupada = maquina.get("ocupada")
+        if maquina is None:
+            return False
 
-    if not isinstance(ocupada, bool):
-        raise ValueError(
-            f"El estado de {box_id} debe ser True o False."
-        )
+        # Ya fue ocupada por esta operación.
+        if maquina.get("estado") == "ocupada":
+            return True
 
-    return not ocupada
+        # Solo se permite pasar de reservada a ocupada.
+        if maquina.get("estado") != "reservada":
+            return False
+
+        maquina["estado"] = "ocupada"
+
+        # Conservamos external_reference para identificar
+        # qué operación aprobada ocupó esta máquina.
+        maquina["request_id"] = None
+        maquina["reservada_hasta"] = None
+
+        guardar_maquinas(datos)
+
+        return True
 
 def cargar_operaciones():
     if not ARCHIVO_OPERACIONES.exists():
@@ -138,6 +290,64 @@ def cargar_operaciones():
 
     with open(ARCHIVO_OPERACIONES, "r", encoding="utf-8") as archivo:
         return json.load(archivo)
+
+
+def cargar_maquinas():
+    """
+    Lee maquinas.json y devuelve su contenido.
+    """
+
+    with lock_maquinas:
+
+        if not ARCHIVO_MAQUINAS.exists():
+            raise FileNotFoundError(
+                "No se encontró maquinas.json."
+            )
+
+        with open(
+            ARCHIVO_MAQUINAS,
+            "r",
+            encoding="utf-8"
+        ) as archivo:
+
+            datos = json.load(archivo)
+
+        maquinas = datos.get("maquinas")
+
+        if not isinstance(maquinas, list):
+            raise ValueError(
+                "maquinas.json no contiene una lista válida."
+            )
+
+        return datos
+
+
+def guardar_maquinas(datos):
+    """
+    Guarda maquinas.json mediante escritura atómica.
+    """
+
+    with lock_maquinas:
+
+        archivo_temporal = ARCHIVO_MAQUINAS.with_suffix(".tmp")
+
+        with open(
+            archivo_temporal,
+            "w",
+            encoding="utf-8"
+        ) as archivo:
+
+            json.dump(
+                datos,
+                archivo,
+                indent=4,
+                ensure_ascii=False
+            )
+
+        os.replace(
+            archivo_temporal,
+            ARCHIVO_MAQUINAS
+        )
 
 
 def guardar_operaciones(operaciones):
@@ -148,6 +358,41 @@ def guardar_operaciones(operaciones):
 
     os.replace(archivo_temporal, ARCHIVO_OPERACIONES)
 
+
+def liberar_maquina(box_id):
+    """
+    Libera manualmente una máquina ocupada.
+
+    Devuelve True si pudo liberarla.
+    Devuelve False si no existe o no está ocupada.
+    """
+
+    with lock_maquinas:
+
+        datos = cargar_maquinas()
+
+        maquina = next(
+            (
+                m for m in datos["maquinas"]
+                if m.get("box_id", "").strip().upper() == box_id
+            ),
+            None
+        )
+
+        if maquina is None:
+            return False
+
+        if maquina.get("estado") != "ocupada":
+            return False
+
+        maquina["estado"] = "disponible"
+        maquina["request_id"] = None
+        maquina["external_reference"] = None
+        maquina["reservada_hasta"] = None
+
+        guardar_maquinas(datos)
+
+        return True
 
 # --------------------------------------------------
 # MERCADO PAGO
@@ -447,10 +692,12 @@ def actualizar_operacion(referencia, cambios):
 
 
 
+
 def verificar_operacion(operacion):
     """
     Consulta Mercado Pago y procesa los pagos.
-    Controla la vigencia configurable de cada operación.
+    Controla la vigencia configurable de cada operación
+    y actualiza el estado de la máquina.
     """
 
     referencia = operacion["external_reference"]
@@ -587,6 +834,11 @@ def verificar_operacion(operacion):
             else None
         )
 
+        if fecha_aprobacion and fecha_aprobacion.tzinfo is None:
+            fecha_aprobacion = fecha_aprobacion.replace(
+                tzinfo=timezone.utc
+            )
+
         if (
             fecha_aprobacion is None
             or fecha_aprobacion > fecha_limite
@@ -613,7 +865,51 @@ def verificar_operacion(operacion):
 
             return
 
-        # CASO 3: Pago aprobado y validado dentro del plazo
+        # CASO 3: Pago aprobado y validado dentro del plazo.
+        # Primero cambiar la máquina a ocupada.
+
+        try:
+
+            maquina_ocupada = marcar_maquina_ocupada(
+                referencia
+            )
+
+        except Exception as error:
+
+            maquina_ocupada = False
+
+            print(
+                "\n[ERROR CRITICO] No se pudo actualizar "
+                "el estado de la máquina."
+                f"\nReferencia: {referencia}"
+                f"\nError: {error}"
+            )
+
+        if not maquina_ocupada:
+
+            actualizar_operacion(
+                referencia,
+                {
+                    "status": "review_required",
+                    "payment_id": str(pago.get("id")),
+                    "review_reason": (
+                        "El pago fue aprobado y validado, "
+                        "pero no se pudo confirmar la ocupación "
+                        "de la máquina. Requiere revisión manual."
+                    )
+                }
+            )
+
+            print(
+                "\n[REVISION MANUAL] ERROR AL OCUPAR MAQUINA"
+                f"\nReferencia: {referencia}"
+            )
+
+            return
+
+        # La máquina ya está ocupada.
+        # Ahora registrar la operación como aprobada.
+
         actualizar_operacion(
             referencia,
             {
@@ -632,6 +928,7 @@ def verificar_operacion(operacion):
             f"\nReferencia: {referencia}"
             f"\nImporte: ${operacion['amount']:.2f}"
             f"\nPayment ID: {pago.get('id')}"
+            "\nMaquina: OCUPADA"
             "\n====================================\n"
         )
 
@@ -659,7 +956,7 @@ def verificar_operacion(operacion):
             )
 
         # Mientras exista un pago en proceso,
-        # no cerrar automáticamente la operación.
+        # no cerrar ni liberar la reserva.
         return
 
     # CASO 5: Estados de pago desconocidos
@@ -685,12 +982,35 @@ def verificar_operacion(operacion):
 
         return
 
-    # CASO 6: Operación ya vencida
+    # CASO 6: Operación ya vencida.
+    # Si no hay pagos que requieran revisión,
+    # intentar liberar la reserva.
+
     if estado_actual == "expired":
+
+        try:
+
+            liberada = liberar_reserva_maquina(referencia)
+
+            if liberada:
+                print(
+                    "\n[RESERVA LIBERADA]"
+                    f"\nReferencia: {referencia}"
+                )
+
+        except Exception as error:
+
+            print(
+                "\n[ERROR LIBERANDO RESERVA]"
+                f"\nReferencia: {referencia}"
+                f"\nError: {error}"
+            )
+
         return
 
     # CASO 7: No hay pagos pendientes ni aprobados.
     # Comprobar si transcurrieron los minutos configurados.
+
     if ahora >= fecha_limite:
 
         actualizar_operacion(
@@ -715,6 +1035,26 @@ def verificar_operacion(operacion):
             f"\nReferencia: {referencia}"
             f"\nVigencia: {vigencia} minutos"
         )
+
+        # Liberar la reserva de la máquina.
+        try:
+
+            liberada = liberar_reserva_maquina(referencia)
+
+            if liberada:
+                print(
+                    "[RESERVA LIBERADA]"
+                    f"\nBox: {operacion.get('box_nombre')}"
+                )
+
+        except Exception as error:
+
+            print(
+                "[ERROR LIBERANDO RESERVA]"
+                f"\nReferencia: {referencia}"
+                f"\nError: {error}"
+            )
+
 
 
 
@@ -1027,6 +1367,7 @@ def inicio():
 # INICIAR PAGO
 # --------------------------------------------------
 
+
 @app.route("/iniciar-pago", methods=["POST"])
 def iniciar_pago():
 
@@ -1051,8 +1392,38 @@ def iniciar_pago():
 
     monto = obtener_monto()
 
-    # Evita que un doble clic cree dos operaciones
-    # para el mismo formulario.
+    referencia = (
+        "LAV-"
+        + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
+        + "-"
+        + secrets.token_hex(4).upper()
+    )
+
+    ahora = datetime.now(timezone.utc)
+    duracion_reserva = obtener_duracion_reserva()
+    reservada_hasta = ahora + timedelta(
+        minutes=duracion_reserva
+    )
+
+    operacion = {
+        "request_id": request_id,
+        "external_reference": referencia,
+        "box_id": box_id,
+        "box_nombre": box["nombre"],
+        "amount": float(monto),
+        "currency_id": "ARS",
+        "status": "creating",
+        "preference_id": None,
+        "init_point": None,
+        "payment_id": None,
+        "created_at": ahora.isoformat(),
+        "reservation_expires_at": reservada_hasta.isoformat()
+    }
+
+    # Registrar la operación y reservar el box.
+    # El orden de los bloqueos es siempre:
+    # lock_operaciones -> lock_maquinas.
+
     with lock_operaciones:
 
         operaciones = cargar_operaciones()
@@ -1076,22 +1447,26 @@ def iniciar_pago():
                         "Esperá unos segundos."
             ), 409
 
-        # Verificar nuevamente la disponibilidad
-        # antes de crear una operación.
         try:
-            disponible = maquina_disponible(box_id)
+
+            reservada = reservar_maquina(
+                box_id,
+                request_id,
+                referencia,
+                reservada_hasta
+            )
 
         except Exception as error:
 
-            print("[ERROR ESTADO MAQUINA]", error)
+            print("[ERROR RESERVA MAQUINA]", error)
 
             return render_template(
                 "error.html",
-                mensaje="No se pudo verificar el estado de la máquina. "
+                mensaje="No se pudo verificar o reservar la máquina. "
                         "Contactá al personal del lavadero."
             ), 500
 
-        if not disponible:
+        if not reservada:
 
             return render_template(
                 "pago.html",
@@ -1101,32 +1476,33 @@ def iniciar_pago():
                 maquina_ocupada=True
             ), 409
 
-        referencia = (
-            "LAV-"
-            + datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-            + "-"
-            + secrets.token_hex(4).upper()
-        )
-
-        operacion = {
-            "request_id": request_id,
-            "external_reference": referencia,
-            "box_id": box_id,
-            "box_nombre": box["nombre"],
-            "amount": float(monto),
-            "currency_id": "ARS",
-            "status": "creating",
-            "preference_id": None,
-            "init_point": None,
-            "payment_id": None,
-            "created_at": datetime.now(timezone.utc).isoformat()
-        }
-
         operaciones.append(operacion)
-        guardar_operaciones(operaciones)
 
-    # La llamada a Mercado Pago se hace fuera del lock.
-    # Así otros boxes pueden iniciar sus operaciones en paralelo.
+        try:
+            guardar_operaciones(operaciones)
+
+        except Exception as error:
+
+            # Si no se pudo registrar la operación,
+            # liberar la reserva para evitar un bloqueo.
+            try:
+                liberar_reserva_maquina(referencia)
+            except Exception as error_liberacion:
+                print(
+                    "[ERROR LIBERANDO RESERVA]",
+                    error_liberacion
+                )
+
+            print("[ERROR GUARDANDO OPERACION]", error)
+
+            return render_template(
+                "error.html",
+                mensaje="No se pudo registrar la operación. "
+                        "Contactá al personal del lavadero."
+            ), 500
+
+    # Crear preferencia fuera de los bloqueos.
+    # Otros boxes pueden procesar pagos en paralelo.
 
     detalle_error = ""
 
@@ -1143,10 +1519,13 @@ def iniciar_pago():
             operaciones = cargar_operaciones()
 
             for op in operaciones:
+
                 if op["external_reference"] == referencia:
+
                     op["preference_id"] = resultado.get("id")
                     op["init_point"] = url_pago
                     op["status"] = "pending"
+
                     break
 
             guardar_operaciones(operaciones)
@@ -1175,17 +1554,32 @@ def iniciar_pago():
 
         print("Error:", detalle_error)
 
+    # Registrar el error y liberar la reserva.
     with lock_operaciones:
 
         operaciones = cargar_operaciones()
 
         for op in operaciones:
+
             if op["external_reference"] == referencia:
+
                 op["status"] = "creation_error"
                 op["error"] = detalle_error
+
                 break
 
         guardar_operaciones(operaciones)
+
+    try:
+
+        liberar_reserva_maquina(referencia)
+
+    except Exception as error:
+
+        print(
+            "[ERROR LIBERANDO RESERVA]",
+            error
+        )
 
     return render_template(
         "error.html",
@@ -1193,6 +1587,40 @@ def iniciar_pago():
     ), 500
 
 
+@app.route("/liberar-maquina/<box_id>", methods=["POST"])
+def ruta_liberar_maquina(box_id):
+
+    box_id = box_id.strip().upper()
+
+    try:
+
+        liberada = liberar_maquina(box_id)
+
+        if not liberada:
+
+            return {
+                "ok": False,
+                "mensaje": (
+                    f"No se pudo liberar {box_id}. "
+                    "Verificá que exista y esté ocupada."
+                )
+            }, 409
+
+        return {
+            "ok": True,
+            "mensaje": f"{box_id} está disponible."
+        }, 200
+
+    except Exception as error:
+
+        print(
+            f"[ERROR LIBERANDO {box_id}] {error}"
+        )
+
+        return {
+            "ok": False,
+            "mensaje": "Error interno al liberar la máquina."
+        }, 500
 
 # --------------------------------------------------
 # INICIO DEL SERVIDOR
